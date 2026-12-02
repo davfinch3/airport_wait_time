@@ -2,9 +2,7 @@
 
 **[View the full report](https://davfinch3.github.io/airport_wait_time/airportBusyPredictor.html)**
 
-What will the security wait be at Newark Liberty International Airport (EWR) Terminal ___ on ___ at ___?
-This project collects data from four sources and builds a model to answer that question.
-It was my final project for the Unstructured Data course in the Notre Dame MSBA program.
+I can't stand waiting in long lines. Airport security lines are particularly frustrating to me, especially during peak travel times. RoadGenius states that about 130,000 passengers travel through the Newark airport every day. In 2025, nearly 50 million used the airport. With this number of passengers, one can expect long wait times at security checkpoints. The goal of this project is to answer one question: what will the security wait be at Newark Liberty International Airport (EWR) Terminal ___ on ___ at ___?
 
 ## Data
 | Data | Source | Format |
