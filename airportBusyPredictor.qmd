@@ -1,0 +1,711 @@
+---
+title: "Airport Wait Time Predictor"
+author: "David Finch"
+format:
+  html:
+    toc: true
+    toc-location: left
+    theme: zephyr
+    highlight-style: breeze
+    self-contained: true
+jupyter: python3
+---
+
+## This Project
+I can't stand waiting in long lines. Airport security lines are particularly frustrating to me, especially during peak travel times. RoadGenius states that about 130,000 passengers travel through the Newark airport every day. In 2025, nearly 50 million used the airport. With this number of passengers, one can expect long wait times at security checkpoints. The goal of this project is to answer one question: what will the security wait be at Newark Liberty International Airport (EWR) Terminal ___ on ___ at ___?
+
+I gathered data from the following sources:
+
+- Posted security wait times for each terminal, hour by hour, from a public Hugging Face dataset. This is what the model predicts.
+- Passenger volume at each EWR checkpoint, scraped from the weekly PDF reports in the Transportation Security Administration (TSA) FOIA reading room.
+- Federal holidays from python's holiday dataset since travel picks up in the days around them.
+- Weather forecasts made the day before, from Open-Meteo API.
+
+I compare the model against two simple guesses (the average wait over the last five days, and the typical wait for that terminal, weekday and hour) to see whether the extra data actually helps.
+
+## Data Sources
+
+| Data | Source | Format | How it was collected |
+|---|---|---|---|
+| Posted security waits (target) | [digitalhen/us-airport-wait-times](https://huggingface.co/datasets/digitalhen/us-airport-wait-times), `hourly` table, Hugging Face | Structured table | `datasets.load_dataset` |
+| Passenger volume by checkpoint | [TSA FOIA Electronic Reading Room](https://www.tsa.gov/foia/readingroom), "Throughput Data" weekly PDFs | Unstructured (web pages and PDFs) | Scraped with Playwright and BeautifulSoup, PDFs read with pdfplumber |
+| Weather forecasts | [Open-Meteo Previous Runs API](https://open-meteo.com/en/docs/previous-runs-api) | Semi-structured (JSON) | `requests` |
+| Federal holidays | [`holidays` Python package](https://pypi.org/project/holidays/) | Python library | `holidays.US()` |
+
+The three main sources show the range of data this course covers. The wait times arrive as a ready-made table. The weather arrives as JSON that has to be unpacked into rows. The passenger counts are the hardest: they are only published as 1,400-page PDFs on a website, so getting them took scraping the site and parsing the PDF tables.
+
+The wait time data and Open-Meteo data are shared under the [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) license. TSA throughput data is a public record released under the Freedom of Information Act. All data was accessed in November and December 2026. The wait times cover April 1 to November 27, 2026, and the TSA passenger counts cover March 30, 2025 to November 28, 2026.
+
+## Setup
+```{python}
+import pandas as pd
+import matplotlib.pyplot as plt
+from datasets import load_dataset
+import asyncio
+import io
+import re
+from urllib.parse import urljoin
+from playwright.async_api import async_playwright
+from bs4 import BeautifulSoup
+import pdfplumber
+from pathlib import Path
+import holidays
+import requests
+from xgboost import XGBRegressor
+```
+
+## Data Collection
+# Airport Wait Times
+```{python}
+# Hugging Face dataset shows wait times at security checkpoints at EWR
+
+ds = load_dataset('digitalhen/us-airport-wait-times', 'hourly', split='train')
+hourly = ds.to_pandas()
+ewr = hourly[(hourly['airport'] == 'EWR') &
+             (hourly['queue_type'] == 'standard')].copy()
+#ewr.to_csv('ewr_waits_hourly.csv', index=False)
+ewr.head()
+```
+
+```{python}
+ewr_hourly = pd.read_csv('ewr_waits_hourly.csv')
+ewr_hourly['hour_et'] = pd.to_datetime(ewr_hourly['hour_et'].astype(str).str[:19])
+
+print(ewr_hourly['terminal'].unique())
+print(ewr_hourly['hour_et'].min(), ewr_hourly['hour_et'].max())
+```
+
+After November 19th, Terminal A reports a 0 minute wait time every hour. Before that its daily averages were 2 to 5 minutes. The data for Terminal A seems broken, so I dropped Terminal A from November 19-November 27 (the last collected week) so those values wouldn't impact the model later on. So I calculated the daily average wait time for later use.
+
+```{python}
+# Terminal A's daily average wait
+terminal_a = ewr_hourly[ewr_hourly['terminal'] == 'A']
+terminal_a.groupby(terminal_a['hour_et'].dt.date)['avg_wait'].mean().tail(14).round(2)
+```
+
+```{python}
+# removing the broken rows
+broken = (ewr_hourly['terminal'] == 'A') & (ewr_hourly['hour_et'] >= pd.Timestamp('2026-11-19'))
+print('Dropping', broken.sum(), 'Terminal A hours')
+ewr_hourly = ewr_hourly[~broken].reset_index(drop=True)
+```
+
+# Average Wait by Hour (using data from 4/1/2026 to 11/27/2026)
+```{python}
+# plotting the average wait by hour of day to compare by terminal
+ewr_hourly['hour'] = ewr_hourly['hour_et'].dt.hour
+ewr_hourly.groupby(['hour', 'terminal'])['avg_wait'].mean().unstack().plot(figsize=(10, 5))
+plt.ylabel('Average posted wait (minutes)')
+plt.title('EWR standard security wait by hour')
+plt.show()
+```
+
+# Passenger Volume Data via TSA
+These get the links to the weekly PDFs from the TSA FOIA reading room, then parse the PDFs. The PDFs are structured as tables, but the tables are not consistent across weeks, so the parsing has to be flexible. The goal is to get one row per terminal per hour with the number of passengers screened.
+```{python}
+# get the individual links for the weekly PDFs from TSA 
+START_DATE = pd.Timestamp('2025-03-30')   # one year before the wait data starts, so every day has last year's counts
+
+# 1132 = the "Throughput Data" option in the page's Category dropdown
+BASE_URL = 'https://www.tsa.gov/foia/readingroom?field_foia_tax_category_target_id=1132&page='
+
+async def get_tsa_pdf_links():
+    pdf_links = []
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page()
+        for n in range(20):
+            await page.goto(BASE_URL + str(n))
+            await page.wait_for_timeout(2000)
+            soup = BeautifulSoup(await page.content(), 'html.parser')
+
+            # files are listed by upload date, not by week, so check every row
+            found_on_page = 0
+            for link in soup.select('tbody tr a.foia-reading-link'):
+                # title "TSA Throughput Data to November 15, 2026 to November 21, 2026"
+                title = link.get_text(' ', strip=True)
+                dates = re.findall(r'[A-Z][a-z]+\s+\d{1,2},\s*\d{4}', title)
+                if len(dates) == 0:
+                    print('No dates found, skipping:', title)
+                    continue
+                week_end = pd.to_datetime(dates[-1])
+                # weeks run Sunday to Saturday; count back from the end date because
+                # one title has a typo in its start date ("August 30" for August 3, 2025)
+                week_start = week_end - pd.Timedelta(days=6)
+
+                if week_end >= START_DATE:
+                    found_on_page += 1
+                    pdf_links.append({'week_start': week_start,
+                                      'week_end': week_end,
+                                      'title': title,
+                                      'link': urljoin(page.url, link['href'])})
+
+            if found_on_page == 0:
+                break
+        await browser.close()
+
+    return pdf_links
+
+
+pdf_links = pd.DataFrame(await get_tsa_pdf_links())
+pdf_links = pdf_links.drop_duplicates('link').sort_values('week_start').reset_index(drop=True)
+print(len(pdf_links), 'weeks from', pdf_links['week_start'].min().date(), 'to', pdf_links['week_end'].max().date())
+```
+
+```{python}
+# parse the weekly PDFs into one row per terminal per hour with the number of passengers screened
+def parse_pdf(pdf_file, week_start):
+    rows = []
+    airport = None
+    date = None
+    hour = None
+    with pdfplumber.open(pdf_file) as pdf:
+        for pg in pdf.pages:
+            text = pg.extract_text() or ''
+            if 'EWR' not in text and 'CKPT-' not in text:
+                pg.flush_cache()
+                continue
+
+            for row in pg.extract_table() or []:
+                if len(row) == 9 and row[8] is not None:   # some PDFs add an empty column after City
+                    row = row[:5] + row[6:]
+                row = (row + [None] * 8)[:8]        # some pages have an extra empty column
+                if row[0] and '\n' in row[0]:       # skip the page-header junk cell
+                    continue
+                # date, hour and airport are only filled in when they change, so keep the last value seen and carry it forward
+                if row[0]:
+                    date = row[0]                   # like '6/18/2025'
+                if row[1]:
+                    hour = row[1]                   # like '20:00'
+                if row[2]:
+                    airport = row[2]
+                checkpoint, pax = row[6], row[7]
+                if airport != 'EWR' or not checkpoint or pax is None:
+                    continue
+
+                # use the PDF's own date and hour, so a missing hour can't shift the rest of the week
+                time = pd.to_datetime(date + ' ' + hour, format='%m/%d/%Y %H:%M')
+                rows.append({'time': time,
+                             'date': time.date(),
+                             'hour': time.hour,
+                             'terminal': checkpoint[5],     # 'CKPT-A1' -> 'A'
+                             'checkpoint': checkpoint,
+                             'pax': int(str(pax).replace(',', ''))})
+            pg.flush_cache()
+    return rows
+
+PASSENGER_CSV = Path('ewr_passengers.csv')
+
+async def get_passengers(weeks):
+    if PASSENGER_CSV.exists():
+        rows = pd.read_csv(PASSENGER_CSV).to_dict('records')
+    else:
+        rows = []
+    done_weeks = {row['week_start'] for row in rows}
+
+    async with async_playwright() as p:
+        browser = await p.chromium.launch()
+        page = await browser.new_page()
+        for _, w in weeks.iterrows():
+            week_start = str(w['week_start'].date())
+            if week_start in done_weeks:
+                print('Already saved, skipping:', week_start)
+                continue
+
+            response = await page.request.get(w['link'], timeout=120000)
+            body = await response.body()
+            if not body.startswith(b'%PDF'):
+                print('Failed:', response.status, w['link'])
+                continue
+            week = parse_pdf(io.BytesIO(body), w['week_start'])   # read from memory
+            for row in week:
+                row['week_start'] = week_start
+
+            # a full week should have 168 hours
+            n_hours = len({row['time'] for row in week})
+            print(week_start, len(week), 'rows,', n_hours, 'hours')
+            if n_hours != 168:
+                print('   CHECK THIS WEEK: expected 168 hours (a few weeks really are missing an hour in the TSA report)')
+
+            rows.extend(week)
+            pd.DataFrame(rows).to_csv(PASSENGER_CSV, index=False)
+            await asyncio.sleep(2)
+        await browser.close()
+    return pd.DataFrame(rows)
+```
+
+```{python}
+# running the scraper
+# passengers = await get_passengers(pdf_links)
+passengers.head(20)
+```
+
+# Holidays
+Holidays offer intersting travel patterns, so I found it important to indicate them in the model.
+```{python}
+us_holidays = holidays.US(years=[2025, 2026, 2027, 2028])
+holiday_dates = sorted(us_holidays.keys())
+
+holiday_rows = []
+for day in pd.date_range('2026-03-29', '2027-12-31'):   # through 2027 so future dates can be predicted
+    day = day.date()
+    next_holiday = min(h for h in holiday_dates if h >= day)
+    last_holiday = max(h for h in holiday_dates if h <= day)
+    holiday_rows.append({'date': day,
+                         'is_holiday': day in us_holidays,
+                         'holiday_name': us_holidays.get(day),
+                         'days_to_holiday': (next_holiday - day).days,
+                         'days_since_holiday': (day - last_holiday).days})
+
+holiday_df = pd.DataFrame(holiday_rows)
+holiday_df.to_csv('ewr_holidays.csv', index=False)
+holiday_df[holiday_df['date'].between(pd.Timestamp('2026-11-22').date(), pd.Timestamp('2026-11-30').date())]
+```
+
+# Weather
+Weather data comes from the Open-Meteo Previous Runs API (<https://open-meteo.com/en/docs/previous-runs-api>). Instead of the weather that actually happened, it gives the forecast made one day earlier for each hour, which is useful because it reflects the information available to travelers planning their trips.
+
+```{python}
+WEATHER_URL = 'https://previous-runs-api.open-meteo.com/v1/forecast'
+
+def get_weather():
+    params = {'latitude': 40.69, 'longitude': -74.17,   # Newark airport
+              'start_date': '2026-03-29',               # same first day as the TSA weeks
+              'end_date': '2026-11-27',                 # last day of wait data
+              # "_previous_day1" = the forecast made the day before
+              'hourly': 'temperature_2m_previous_day1,precipitation_previous_day1,'
+                        'precipitation_probability_previous_day1,wind_gusts_10m_previous_day1',
+              'temperature_unit': 'fahrenheit',
+              'precipitation_unit': 'inch',
+              'wind_speed_unit': 'mph',
+              'timezone': 'America/New_York'}
+    response = requests.get(WEATHER_URL, params=params, timeout=60)
+    data = response.json()['hourly']
+
+    weather_rows = []
+    for i in range(len(data['time'])):
+        weather_rows.append({'time': pd.to_datetime(data['time'][i]),
+                             'fcst_temp_f': data['temperature_2m_previous_day1'][i],
+                             'fcst_precip_in': data['precipitation_previous_day1'][i],
+                             'fcst_rain_chance': data['precipitation_probability_previous_day1'][i],
+                             'fcst_gust_mph': data['wind_gusts_10m_previous_day1'][i]})
+    print(len(weather_rows), 'hours of forecasts')
+    return pd.DataFrame(weather_rows)
+```
+
+```{python}
+weather = get_weather()
+weather.head()
+```
+
+```{python}
+weather.to_csv('ewr_weather.csv', index=False)
+```
+
+```{python}
+weather = pd.read_csv('ewr_weather.csv', parse_dates=['time'])
+```
+
+# Feature Table
+Each row is one terminal at one hour. The column to predict is average wait. Every other column is something we would know the day before:
+
+- Time: hour of day, weekday (0 = Monday), month
+- Recent waits: the wait at the same terminal and hour 1 day ago, and the average over the last 5 days (only days before the one being predicted)
+- Holidays: joined on the date
+- Weather forecast: joined on the exact hour
+- TSA passenger volume: the typical number of passengers screened at that terminal on that weekday and hour (joined later, inside the testing loop)
+
+Rows with no wait history in the 5 days before are dropped. That happens on the first day of data and right after a gap in the wait data (July 3 to July 11).
+
+```{python}
+features = ewr_hourly[['terminal', 'hour_et', 'avg_wait']].copy()
+features['date'] = features['hour_et'].dt.normalize()   # midnight of that day, for joining
+features['hour'] = features['hour_et'].dt.hour
+features['weekday'] = features['hour_et'].dt.dayofweek  # 0 = Monday
+features['month'] = features['hour_et'].dt.month
+
+# recent waits: for each of the last 5 days, shift the waits forward that many days and join them back on, so each row sees the same hour on earlier days
+for days_ago in range(1, 6):
+    past = features[['terminal', 'hour_et', 'avg_wait']].copy()
+    past['hour_et'] = past['hour_et'] + pd.Timedelta(days=days_ago)
+    past = past.rename(columns={'avg_wait': f'wait_{days_ago}d_ago'})
+    features = features.merge(past, on=['terminal', 'hour_et'], how='left')
+
+past_cols = ['wait_1d_ago', 'wait_2d_ago', 'wait_3d_ago', 'wait_4d_ago', 'wait_5d_ago']
+features['recent_wait_5d'] = features[past_cols].mean(axis=1)   # skips missing days
+features = features.drop(columns=past_cols[1:])                 # keep only wait_1d_ago
+
+# holidays by date
+hol = holiday_df[['date', 'is_holiday', 'days_to_holiday', 'days_since_holiday']].copy()
+hol['date'] = pd.to_datetime(hol['date'])
+features = features.merge(hol, on='date', how='left')
+
+# weather forecast by hour
+features = features.merge(weather.rename(columns={'time': 'hour_et'}), on='hour_et', how='left')
+
+before = len(features)
+features = features.dropna(subset=['recent_wait_5d']).reset_index(drop=True)
+print(before, 'rows ->', len(features), 'rows after dropping hours with no recent history')
+features.head()
+```
+
+```{python}
+features.to_csv('ewr_features.csv', index=False)
+```
+
+## TSA Passenger Volume
+The TSA releases its counts after a week's conclusion, so I couldn't use the actual count for the day we're predicting. Instead I used the average number of passengers for that terminal, weekday and hour. That average has to come only from dates before the month being tested. Note that Terminal B is used to describe B1, B2, and B3. 
+
+```{python}
+passengers = pd.read_csv('ewr_passengers.csv', parse_dates=['time'])
+
+tsa_hourly = passengers.groupby(['terminal', 'time'], as_index=False)['pax'].sum()
+tsa_hourly['weekday'] = tsa_hourly['time'].dt.dayofweek   # 0 = Monday
+tsa_hourly['hour'] = tsa_hourly['time'].dt.hour
+tsa_hourly.head()
+```
+
+Passenger counts from the same week last year are known long before the day being predicted, so they can be joined straight onto the feature table. Shifting by 52 weeks (364 days) keeps the weekday the same, so a Monday lines up with last year's Monday. `pax_last_year` is the count at that terminal for the same hour a year earlier.
+
+```{python}
+# shift last year's counts forward 52 weeks so they line up with this year's dates
+last_year = tsa_hourly[['terminal', 'time', 'pax']].copy()
+last_year['hour_et'] = last_year['time'] + pd.Timedelta(days=364)
+last_year = last_year.rename(columns={'pax': 'pax_last_year'})[['terminal', 'hour_et', 'pax_last_year']]
+
+features = features.drop(columns=['pax_last_year'], errors='ignore')   # safe to re-run
+features = features.merge(last_year, on=['terminal', 'hour_et'], how='left')
+
+print(round(features['pax_last_year'].notna().mean() * 100, 1), "% of hours have last year's count")
+features[['terminal', 'hour_et', 'avg_wait', 'pax_last_year']].head()
+```
+
+# Benchmarks and Model
+These are the benchmarks to test how effective the model is:
+1. Recent average: predict the average wait at the same terminal and hour over the last 5 days.
+2. Typical week: predict the average wait for that terminal, weekday and hour in all earlier months.
+
+I used XGBoost, which builds many small decision trees, each one correcting the errors of the trees before it. It uses all of the features: time, recent waits, holidays, the weather forecast, typical TSA volume and last year's TSA volume, and is trained to minimize absolute error.
+
+It tests month by month. To predict July it only uses data from before July; to predict August it uses everything before August, and so on. The benchmarks and the model are scored on the same hours.
+
+```{python}
+# making terminal letter/holiday into a number for XGBoost
+features['terminal_code'] = features['terminal'].map({'A': 0, 'B': 1, 'C': 2})
+features['is_holiday'] = features['is_holiday'].astype(int)
+
+MODEL_FEATURES = ['terminal_code', 'hour', 'weekday',
+                  'wait_1d_ago', 'recent_wait_5d',
+                  'is_holiday', 'days_to_holiday', 'days_since_holiday',
+                  'fcst_temp_f', 'fcst_precip_in', 'fcst_rain_chance', 'fcst_gust_mph',
+                  'typical_pax', 'pax_last_year']
+
+def make_model():
+    return XGBRegressor(n_estimators=300, max_depth=6, learning_rate=0.05,
+                        objective='reg:absoluteerror', random_state=42)
+```
+
+```{python}
+TEST_MONTHS = [7, 8, 9, 10, 11]
+
+results = []
+for month in TEST_MONTHS:
+    # split by date: train on everything before the test month
+    test_start = pd.Timestamp(2026, month, 1)
+    test_end = test_start + pd.DateOffset(months=1)
+    train = features[features['hour_et'] < test_start]
+    test = features[(features['hour_et'] >= test_start) & (features['hour_et'] < test_end)].copy()
+
+    tsa_train = tsa_hourly[(tsa_hourly['time'] >= pd.Timestamp('2026-04-01')) &
+                           (tsa_hourly['time'] < test_start)]
+    typical_pax = (tsa_train.groupby(['terminal', 'weekday', 'hour'], as_index=False)['pax'].mean()
+                            .rename(columns={'pax': 'typical_pax'}))
+    train = train.merge(typical_pax, on=['terminal', 'weekday', 'hour'], how='left')
+    test = test.merge(typical_pax, on=['terminal', 'weekday', 'hour'], how='left')
+
+    # 1. recent average
+    test['pred_recent'] = test['recent_wait_5d']
+
+    # 2. typical week, learned from the earlier months only
+    typical = (train.groupby(['terminal', 'weekday', 'hour'], as_index=False)['avg_wait'].mean()
+                    .rename(columns={'avg_wait': 'pred_typical'}))
+    test = test.merge(typical, on=['terminal', 'weekday', 'hour'], how='left')
+    test['pred_typical'] = test['pred_typical'].fillna(train['avg_wait'].mean())
+
+    # 3. XGBoost, trained on the earlier months only
+    model = make_model()
+    model.fit(train[MODEL_FEATURES], train['avg_wait'])
+    test['pred_xgb'] = model.predict(test[MODEL_FEATURES])
+
+    for method in ['pred_recent', 'pred_typical', 'pred_xgb']:
+        errors = (test['avg_wait'] - test[method]).abs()
+        results.append({'test_month': month,
+                        'method': method,
+                        'n_hours': len(test),
+                        'mae': errors.mean(),
+                        'within_5_min': (errors <= 5).mean()})
+
+results = pd.DataFrame(results)
+results.pivot(index='test_month', columns='method', values=['mae', 'within_5_min']).round(2)
+```
+
+Combine the five months into one overall score per method, weighting each month by its number of hours. The winner changes from month to month, so a single number makes it easier to see which method is best overall.
+
+```{python}
+# overall score: weight each month by how many hours it has
+overall = (results.assign(error_sum=results['mae'] * results['n_hours'],
+                          hits=results['within_5_min'] * results['n_hours'])
+                  .groupby('method')[['error_sum', 'hits', 'n_hours']].sum())
+
+overall['mae'] = overall['error_sum'] / overall['n_hours']
+overall['within_5_min'] = overall['hits'] / overall['n_hours']
+overall[['mae', 'within_5_min', 'n_hours']].round(2)
+```
+
+## Feature Importance
+To see which features the model leans on, we train one final model on all of the data (April through November). This is also the model used for predictions below.
+
+Train the final model on every month and list how much each feature contributes.
+
+```{python}
+# typical TSA volume from every date we have wait data for
+tsa_all = tsa_hourly[tsa_hourly['time'] >= pd.Timestamp('2026-04-01')]
+typical_pax_all = (tsa_all.groupby(['terminal', 'weekday', 'hour'], as_index=False)['pax'].mean()
+                          .rename(columns={'pax': 'typical_pax'}))
+all_data = features.merge(typical_pax_all, on=['terminal', 'weekday', 'hour'], how='left')
+
+final_model = make_model()
+final_model.fit(all_data[MODEL_FEATURES], all_data['avg_wait'])
+
+importance = pd.DataFrame({'feature': MODEL_FEATURES,
+                           'importance': final_model.feature_importances_})
+importance = importance.sort_values('importance')
+importance
+```
+
+This helps to visualize the importance of each feature.
+
+```{python}
+plt.figure(figsize=(8, 5))
+plt.barh(importance['feature'], importance['importance'])
+plt.xlabel('Importance (share of the improvement from each feature)')
+plt.title('What the XGBoost model relies on')
+plt.show()
+```
+
+The recent 5 day wait does most of the work, and TSA passenger volume looks small. That seems odd, since more passengers should mean longer waits, so I double check by comparing how strongly each one moves with the wait, then rerun the month-by-month test with different sets of features.
+
+```{python}
+# actual passengers at each terminal each hour
+actual = tsa_hourly[['terminal', 'time', 'pax']].rename(columns={'time': 'hour_et', 'pax': 'actual_pax'})
+features_actual = features.merge(actual, on=['terminal', 'hour_et'], how='left')
+
+# correlation of each with the wait
+features_actual[['actual_pax', 'recent_wait_5d']].corrwith(features_actual['avg_wait']).round(2)
+```
+
+```{python}
+TIME_FEATURES = ['terminal_code', 'hour', 'weekday']
+feature_sets = {'time only': TIME_FEATURES,
+                'time + typical volume': TIME_FEATURES + ['typical_pax'],
+                "long-range model without last year's volume": TIME_FEATURES + ['is_holiday', 'typical_pax'],
+                'long-range model (with last year\'s volume)': TIME_FEATURES + ['is_holiday', 'typical_pax', 'pax_last_year'],
+                'all features (our model)': MODEL_FEATURES,
+                'all features + actual volume (not known in advance)': MODEL_FEATURES + ['actual_pax']}
+
+comparison = []
+for month in TEST_MONTHS:
+    test_start = pd.Timestamp(2026, month, 1)
+    test_end = test_start + pd.DateOffset(months=1)
+    train = features_actual[features_actual['hour_et'] < test_start]
+    test = features_actual[(features_actual['hour_et'] >= test_start) & (features_actual['hour_et'] < test_end)]
+
+    # typical TSA volume from dates before the test month only (same as the main loop)
+    tsa_train = tsa_hourly[(tsa_hourly['time'] >= pd.Timestamp('2026-04-01')) &
+                           (tsa_hourly['time'] < test_start)]
+    typical_pax = (tsa_train.groupby(['terminal', 'weekday', 'hour'], as_index=False)['pax'].mean()
+                            .rename(columns={'pax': 'typical_pax'}))
+    train = train.merge(typical_pax, on=['terminal', 'weekday', 'hour'], how='left')
+    test = test.merge(typical_pax, on=['terminal', 'weekday', 'hour'], how='left')
+
+    for name, cols in feature_sets.items():
+        model = make_model()
+        model.fit(train[cols], train['avg_wait'])
+        errors = (test['avg_wait'] - model.predict(test[cols])).abs()
+        comparison.append({'features': name, 'error_sum': errors.sum(), 'n_hours': len(test)})
+
+# overall MAE across all test months
+comparison = pd.DataFrame(comparison).groupby('features')[['error_sum', 'n_hours']].sum()
+comparison['mae'] = comparison['error_sum'] / comparison['n_hours']
+comparison['mae'].round(2).sort_values()
+```
+
+Feature importance shows how the model uses each feature given the others, not how much each factor matters in real life. The results above explain the chart:
+
+- Passenger volume does matter nearly as much as I would've thought. The actual number of passengers each hour has a correlation of about 0.67 with the wait. Giving the model the actual count lowers its error from 2.88 to 2.66 minutes, more than any other change. But TSA publishes those counts weeks later, so they aren't known the day before so they can't be used as a predictive measure.
+- Typical volume adds nothing new. What we can use is the typical count for that terminal, weekday and hour, and the model already knows those three things. With only terminal, hour and weekday, the error was 3.90 minutes, and adding typical volume barely changed it to 3.89.
+- Last year's volume helps a little. Unlike typical volume, it carries the season, so it knows summer and the holidays are busier. It lowers the long-range model's error from 3.90 to 3.83 minutes. It helps less in the main model, because recent waits already show what the season is doing, and it can point the wrong way when one year is busier than the other (fall 2025 was busier than fall 2026).
+- TSA staffs for the crowd, so when more people are expected, more lanes open, so waits don't rise in step with passenger numbers. They could use a model like this to determine the lanes to open with more accuracy. If TSA released passenger counts closer to real time, they would likely make the predictions noticeably better.
+
+# Predicting the Wait
+`predict_wait` answers the project question for any terminal and hour. It predicts based on how old the newest wait data is compared with the hour being predicted, aka the gap. If the newest wait is from yesterday the gap is 1 day, and if it is from last week the gap is 7 days.
+
+- If the gap is 14 days or less, a short-range model uses recent waits. There is one model for each gap from 1 to 14 days, and each one was trained with waits exactly that old.
+- If the gap is more than 14 days or there is no wait data at all for that hour, a long-range model that uses only the calendar (terminal, hour, weekday, holiday) and TSA volume. It works for any date up to a year past the last TSA week (the week of 11/28).
+
+```{python}
+MAX_GAP = 14   # recent waits only help up to about two weeks out
+
+waits = ewr_hourly[['terminal', 'hour_et', 'avg_wait']]
+
+def add_recent_waits(df, gap):
+    # waits at the same terminal and hour, from `gap` to `gap + 4` days earlier
+    df = df.copy()
+    past_cols = []
+    for days_ago in range(gap, gap + 5):
+        past = waits.copy()
+        past['hour_et'] = past['hour_et'] + pd.Timedelta(days=days_ago)
+        df = df.merge(past.rename(columns={'avg_wait': f'past_{days_ago}'}),
+                      on=['terminal', 'hour_et'], how='left')
+        past_cols.append(f'past_{days_ago}')
+    df['latest_wait'] = df[f'past_{gap}']
+    df['recent_wait'] = df[past_cols].mean(axis=1)
+    return df.drop(columns=past_cols).dropna(subset=['recent_wait'])
+
+SHORT_FEATURES = ['terminal_code', 'hour', 'weekday',
+                  'latest_wait', 'recent_wait',
+                  'is_holiday', 'days_to_holiday', 'days_since_holiday',
+                  'fcst_temp_f', 'fcst_precip_in', 'fcst_rain_chance', 'fcst_gust_mph',
+                  'typical_pax', 'pax_last_year']
+LONG_FEATURES = ['terminal_code', 'hour', 'weekday', 'is_holiday',
+                 'typical_pax', 'pax_last_year']
+
+# one short-range model for each gap
+short_models = {}
+for gap in range(1, MAX_GAP + 1):
+    train = add_recent_waits(all_data, gap)
+    short_models[gap] = make_model().fit(train[SHORT_FEATURES], train['avg_wait'])
+
+long_model = make_model().fit(all_data[LONG_FEATURES], all_data['avg_wait'])
+print(len(short_models), 'short-range models and 1 long-range model trained')
+```
+
+Get the weather forecast for one hour: the saved day-ahead forecast if we have it, otherwise the live forecast from Open-Meteo. It returns nothing if the date is too far ahead for a forecast.
+
+```{python}
+FORECAST_URL = 'https://api.open-meteo.com/v1/forecast'
+
+def get_forecast(when):
+    # use the saved day-ahead forecast if we have one for this hour
+    saved = weather[weather['time'] == when]
+    if len(saved) > 0:
+        return saved.iloc[0]
+
+    # otherwise ask for the live forecast
+    params = {'latitude': 40.69, 'longitude': -74.17,   # Newark airport
+              'start_date': str(when.date()),
+              'end_date': str(when.date()),
+              'hourly': 'temperature_2m,precipitation,precipitation_probability,wind_gusts_10m',
+              'temperature_unit': 'fahrenheit', 'precipitation_unit': 'inch',
+              'wind_speed_unit': 'mph', 'timezone': 'America/New_York'}
+    data = requests.get(FORECAST_URL, params=params, timeout=60).json()
+    if 'hourly' not in data:   # too far ahead for a forecast
+        return None
+    i = data['hourly']['time'].index(when.strftime('%Y-%m-%dT%H:%M'))
+    return {'fcst_temp_f': data['hourly']['temperature_2m'][i],
+            'fcst_precip_in': data['hourly']['precipitation'][i],
+            'fcst_rain_chance': data['hourly']['precipitation_probability'][i],
+            'fcst_gust_mph': data['hourly']['wind_gusts_10m'][i]}
+```
+
+The prediction function. It builds the features for the requested terminal and hour, works out the gap, picks the short-range or long-range model, prints the prediction and which model made it, and shows the actual wait if that hour has already happened.
+
+```{python}
+def predict_wait(terminal, when):
+    when = pd.Timestamp(when)
+
+    # features every model uses
+    holiday = holiday_df[pd.to_datetime(holiday_df['date']) == when.normalize()].iloc[0]
+    pax = typical_pax_all[(typical_pax_all['terminal'] == terminal) &
+                          (typical_pax_all['weekday'] == when.dayofweek) &
+                          (typical_pax_all['hour'] == when.hour)]['typical_pax'].iloc[0]
+    row = {'terminal_code': {'A': 0, 'B': 1, 'C': 2}[terminal],
+           'hour': when.hour,
+           'weekday': when.dayofweek,
+           'is_holiday': int(holiday['is_holiday']),
+           'days_to_holiday': holiday['days_to_holiday'],
+           'days_since_holiday': holiday['days_since_holiday'],
+           'typical_pax': pax}
+
+    # passengers on the same weekday 52 weeks earlier (blank if we don't have that week)
+    year_ago = when - pd.Timedelta(days=364)
+    same_terminal = tsa_hourly[tsa_hourly['terminal'] == terminal]
+    hour_last_year = same_terminal[same_terminal['time'] == year_ago]['pax']
+    row['pax_last_year'] = hour_last_year.iloc[0] if len(hour_last_year) > 0 else float('nan')
+
+    # the gap: how many days old is our newest wait at this terminal and hour?
+    past = ewr_hourly[(ewr_hourly['terminal'] == terminal) &
+                      (ewr_hourly['hour_et'].dt.hour == when.hour) &
+                      (ewr_hourly['hour_et'] <= when - pd.Timedelta(days=1))]
+    gap = None
+    if len(past) > 0:
+        gap = (when - past['hour_et'].max()).days
+
+    forecast = None
+    if gap is not None and gap <= MAX_GAP:
+        forecast = get_forecast(when)
+
+    if forecast is not None:
+        # short-range: recent waits from `gap` to `gap + 4` days before
+        recent = past[past['hour_et'] >= when - pd.Timedelta(days=gap + 4)]
+        row['latest_wait'] = recent.sort_values('hour_et')['avg_wait'].iloc[-1]
+        row['recent_wait'] = recent['avg_wait'].mean()
+        row.update({name: forecast[name] for name in
+                    ['fcst_temp_f', 'fcst_precip_in', 'fcst_rain_chance', 'fcst_gust_mph']})
+        model, features = short_models[gap], SHORT_FEATURES
+        how = f'short-range model, newest wait is {gap} day(s) old'
+    else:
+        model, features = long_model, LONG_FEATURES
+        how = 'long-range model, no recent waits or forecast'
+
+    prediction = round(float(model.predict(pd.DataFrame([row])[features])[0]), 1)
+    print(f'Terminal {terminal}, {when:%A %B %d, %Y at %I:%M %p}: '
+          f'predicted wait {prediction} minutes ({how})')
+
+    # if this hour already happened, show what the wait really was
+    actual = ewr_hourly[(ewr_hourly['terminal'] == terminal) & (ewr_hourly['hour_et'] == when)]
+    if len(actual) > 0:
+        print('   actual wait:', actual['avg_wait'].iloc[0], 'minutes')
+    return prediction
+```
+
+An hour we already have data for, so we can compare with the real wait. The models were trained on this hour, so this only shows how the function works.
+
+```{python}
+predict_wait(terminal='A', when='2026-11-07 07:00')
+```
+
+Tomorrow morning at 7 AM for each terminal. Our wait data ends in late November, so these use the short-range model for however old the newest waits are:
+
+```{python}
+tomorrow_7am = pd.Timestamp.today().normalize() + pd.Timedelta(days=1, hours=7)
+for terminal in ['A', 'B', 'C']:
+    predict_wait(terminal, tomorrow_7am)
+```
+
+A date months away, which uses the long-range model:
+
+```{python}
+for terminal in ['A', 'B', 'C']:
+    predict_wait(terminal, '2027-05-28 16:00')   # Friday before Memorial Day
+```
+
+# Limitations
+Some limitations of the model:
+1. The model is trained on only one year of data, so it may not generalize well to other years. More years of wait data would improve the model.
+2. The wait times are only present for eight months. The ones missing are the winter months, which make way for snowstorms and Christmas.
+3. There was a week in October with no data, which would impact the model's ability to learn from that period.
+4. Terminal B is three terminals combined into one, which may hide some differences between the two.
+
+# Future Work
+I would start by getting more wait data, especially for the winter months to be able to better train the model. I also would open it up to more airports around the US to be able to predict wait times for more travelers. Finally, I would try to get more real-time data on passenger volume, which would be able to improve the model's accuracy.
